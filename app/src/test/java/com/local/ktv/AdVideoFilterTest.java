@@ -49,6 +49,13 @@ public final class AdVideoFilterTest {
         assertFalse(AdVideoFilter.isTrustedSongUrl("http://example.com/x/promo.ts", "7303235"));
     }
 
+    /** 提示视频也可能是 mp4/其它扩展名：文件名与点歌编号不符同样拦下；编号一致的 mp4 放行。 */
+    @Test
+    public void rejectsMismatchedVideoFileName() {
+        assertFalse(AdVideoFilter.isTrustedSongUrl("http://example.com/x/copyright.mp4", "7303235"));
+        assertTrue(AdVideoFilter.isTrustedSongUrl("http://cdn.example.com/x/7303235.mp4", "7303235"));
+    }
+
     /** 非 http(s) 一律不可信。 */
     @Test
     public void rejectsNonHttpSchemes() {
@@ -62,5 +69,13 @@ public final class AdVideoFilterTest {
     @Test
     public void allowsNonTsUrlWithoutAdMarkers() {
         assertTrue(AdVideoFilter.isTrustedSongUrl("http://cdn.example.com/path/stream?token=abc", "7303235"));
+    }
+
+    /** demo/测试资源特征：wb66/demo 关键字、纯 IP 主机、R2 测试桶一律不可信。 */
+    @Test
+    public void rejectsDemoLikeUrls() {
+        assertFalse(AdVideoFilter.isTrustedSongUrl("https://wb66.cn/f/d/mJMSQ/719.ts", "719"));
+        assertFalse(AdVideoFilter.isTrustedSongUrl("http://154.222.26.244:656/7303235.ts", "7303235"));
+        assertFalse(AdVideoFilter.isTrustedSongUrl("https://pub-abc123.r2.dev/ss/7303235.ts", "7303235"));
     }
 }

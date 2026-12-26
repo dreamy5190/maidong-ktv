@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/mobile/logo.css">
 </head>
 <body>
+  <div id="appLoading" class="loading-mask"><span class="spinner"></span><p>正在加载…</p></div>
   <div class="aurora aurora-one"></div><div class="aurora aurora-two"></div><div class="mesh"></div>
   <div id="offline" class="offline hidden"><span></span>连接中断，正在重新连接…</div>
   <div class="app-shell">
@@ -24,7 +25,7 @@
       <section id="remote" class="page active">
         <article class="hero-card">
           <div class="hero-glow"></div><div class="album"><div class="disc"><span>♪</span></div></div>
-          <div class="hero-copy"><div class="eyebrow"><span class="playing-dot"></span>正在播放</div><h2 id="nowTitle">暂无歌曲</h2><p id="nowSinger">请先点一首喜欢的歌</p><div class="sound-wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+          <div class="hero-copy"><div class="eyebrow"><span class="playing-dot"></span>正在播放</div><h2 id="nowTitle">暂无歌曲</h2><p id="nowSinger">请先点一首喜欢的歌</p><div id="nowDownload" class="hero-download hidden"><span id="nowDownloadText">正在下载…</span><div class="progress"><i id="nowDownloadBar"></i></div></div><div class="sound-wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
         </article>
 
         <div class="controls">
@@ -79,7 +80,12 @@
 
       <section id="queue" class="page">
         <div class="page-heading queue-heading"><div><p>PLAY QUEUE</p><h2>已点歌单</h2></div><span id="queueCount">0 首</span></div>
-        <div class="queue-tip"><span>i</span>置顶歌曲将排在当前歌曲之后</div><div id="queueList" class="list"></div>
+        <div class="queue-tip"><span>i</span>置顶歌曲将排在当前歌曲之后</div>
+        <div id="downloadingBlock" class="downloading-block hidden">
+          <div class="block-title"><h3>正在下载</h3><span id="downloadingSummary"></span></div>
+          <div id="downloadingList" class="list"></div>
+        </div>
+        <div id="queueList" class="list"></div>
       </section>
     </main>
 

@@ -109,7 +109,7 @@ object SongApiClient {
             .onFailure { Log.w(TAG, "native resolver failed", it) }
             .getOrNull()
 
-    /** DB cloud_url fallback —— 广告过滤已移除, 直接返回库内地址。 */
+    /** DB cloud_url fallback —— 返回库内地址（下载前的版权/广告闸门在 SongOkDownloadManager）。 */
     private fun fetchFromDb(musicno: String): String? {        try {
             val db = MuseDatabase()
             if (db.open()) {

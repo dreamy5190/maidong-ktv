@@ -254,6 +254,9 @@ class MainActivity : AppCompatActivity() {
      */
     val downloads: MutableList<DownloadTask> = ArrayList<DownloadTask>()
 
+    /** 下载进度刷新列表的节流时间（OkDownload 每 250ms 回调一次，避免频繁重绘/focus 抖动）。 */
+    private var lastDownloadProgressUiAt = 0L
+
     private var content: LinearLayout? = null
     private var nav: LinearLayout? = null
     private var header: TextView? = null
@@ -510,6 +513,10 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        // 旧版本可能把「版权提示视频」缓存成了歌曲文件（持久化地址不可信）→ 启动时清理。
+        purgeUntrustedCopyrightCaches()
+        // 旧版本缓存下来的「提示视频」副本（同一段视频被存成多个歌名）→ 启动时后台按内容去重清一次。
+        io.execute { SongOkDownloadManager.purgeLegacyAdDuplicatesOnce(applicationContext) }
         applyScreenBrightness()
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager?
         // 初始化 API 客户端 (歌曲下载链接)
@@ -556,7 +563,7 @@ class MainActivity : AppCompatActivity() {
         initializeDatabase()
         startRemoteServer()
         updateMobileQrOverlay()
-        // 广告过滤已按需求全部移除: 启动时不再清理任何"注入广告副本"本地文件。
+        // 启动时的版权提示缓存清理已在恢复状态后执行（purgeUntrustedCopyrightCaches）。
         // 预热公放候选缓存（独立守护线程 + 内部超时），让之后的「切歌 → 公放」零 I/O。
         // 延后一点避开曲库加载/启动高峰，但不影响正确性：预热完成前切歌会走安全兜底路径。
         main.postDelayed({ primeRandomCandidates() }, 5_000L)
@@ -4095,6 +4102,7 @@ class MainActivity : AppCompatActivity() {
             put("next", next?.let { songJson(it) } ?: JSONObject.NULL)
             put("queueSize", orderQueue?.size ?: 0)
             put("playing", player?.isPlaying == true)
+            put("downloads", remoteDownloadsJson())
             put("vocalMode", if (originalVocal) "original" else "accompany")
             put("musicVolume", musicVolume)
             put("micVolume", micVolume)
@@ -4233,6 +4241,40 @@ class MainActivity : AppCompatActivity() {
         val array = JSONArray()
         orderQueue?.toList()?.forEach { array.put(songJson(it)) }
         return JSONObject().put("queue", array)
+            .put("downloading", remoteDownloadsJson(excludeQueued = true))
+    }
+
+    /**
+     * 正在下载的任务（点歌后/播放前的预下载也算）→ 远程网页与 TV 列表展示进度。
+     * @param excludeQueued true 时剔除已经在已点列表里的歌（队列接口里避免重复展示）
+     */
+    private fun remoteDownloadsJson(excludeQueued: Boolean = false): JSONArray {
+        val array = JSONArray()
+        val queued = if (excludeQueued) {
+            orderQueue.orEmpty().mapTo(HashSet()) { stableId(it) }
+        } else {
+            null
+        }
+        val seen = HashSet<String>()
+        for (task in downloads.toList()) {
+            val id = stableId(task.song)
+            if (!seen.add(id)) continue
+            if (queued != null && queued.contains(id)) continue
+            // 只展示进行中的下载（暂停/失败/完成不看）
+            if (!SongOkDownloadManager.isDownloading(task.song)) continue
+            val progress = (if (task.progress > 0) task.progress else {
+                SongOkDownloadManager.getDownloadProgress(task.song)
+            }).coerceIn(0, 99)
+            array.put(JSONObject().apply {
+                put("id", id)
+                put("title", task.song.title)
+                put("singer", task.song.singer)
+                put("progress", progress)
+                put("state", task.state)
+                put("current", currentSong?.equals(task.song) == true)
+            })
+        }
+        return array
     }
 
     private fun remoteOrder(json: JSONObject): LocalRemoteServer.ApiResponse {
@@ -4243,12 +4285,17 @@ class MainActivity : AppCompatActivity() {
         if (orderQueue?.any { stableId(it) == id } == true) {
             return remoteError(409, "ALREADY_QUEUED", "歌曲已在已点列表中")
         }
+        val downloading = !isSongReadyForQueue(song)
         main.post {
             addToQueue(song)
             remoteStateVersion++
             saveState()
         }
-        return remoteOk(JSONObject().put("message", "点歌成功"), 201)
+        return remoteOk(
+            JSONObject().put("message", if (downloading) "已点歌，正在下载" else "点歌成功")
+                .put("downloading", downloading),
+            201,
+        )
     }
 
     private fun remoteQueueMutation(method: String, id: String): LocalRemoteServer.ApiResponse {
@@ -5667,6 +5714,81 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * 版权受限的歌曲：源站在取址阶段返回「加客服」提示视频（已被取址闸门拦下），
+     * 这里负责弹 toast 并把这首歌跳过（不进已点 / 当前播放则推进到下一首）。
+     */
+    private fun handleCopyrightSong(song: Song) {
+        val id = stableId(song)
+        pendingQueueSongIds.remove(id)
+        downloads.removeAll { stableId(it.song) == id }
+        val isCurrent = currentSong?.equals(song) == true
+        if (isCurrent) {
+            playbackPreparing = false
+            hideDownloadProgress()
+        }
+        toast("《" + song.title.orEmpty() + "》有版权限制，已跳过")
+        remoteStateVersion++
+        refreshSongAdapter()
+        if (currentTabIndex == 6) loadDownloadedList()
+        if (isCurrent) {
+            skipCurrentAfterCopyright(song)
+        } else {
+            val removed = orderQueue?.removeAll { stableId(it) == id } == true
+            if (removed) {
+                saveState()
+                renderQueue()
+                updateOrderBadge()
+            }
+            if (currentTabIndex == 4) renderSongList()
+        }
+    }
+
+    /**
+     * 版权歌曲正处在播放位时：从已点移除并推进到下一首（不记入已唱）。
+     * 此时提示视频从未下发、播放器尚未开播，先清干净准备态/播放器状态，避免僵尸态。
+     */
+    private fun skipCurrentAfterCopyright(song: Song) {
+        val id = stableId(song)
+        orderQueue?.removeAll { stableId(it) == id }
+        if (player != null) runCatching { player!!.stopPlayback() }
+        currentMediaPlayer = null
+        randomLocalRequestSerial++
+        playbackPreparing = false
+        playWhenPrepared = false
+        releaseVocalPlayer()
+        currentSong = null
+        clearLyrics()
+        updateBottomBar(null, false)
+        saveState()
+        renderQueue()
+        updateOrderBadge()
+        if (browseMode == "ordered") renderSongList()
+        val next = orderQueue?.firstOrNull()
+        if (next != null) {
+            play(next)
+        } else {
+            // 与「切歌 / 播完最后一首」一致：已点清单已空 → 转入公放（随机本地歌曲）。
+            MiliLog.info("版权歌曲已跳过，已点清单为空，转入公放（随机本地歌曲）")
+            playRandomLocalSong(skipped = true)
+        }
+    }
+
+    /** 启动时清理旧版本把「版权提示视频」当成歌曲缓存下来的文件（持久化的 downloadUrl 不可信）。 */
+    private fun purgeUntrustedCopyrightCaches() {
+        val seen = LinkedHashMap<String, Song>()
+        orderQueue.orEmpty().forEach { val id = stableId(it); if (!seen.containsKey(id)) seen[id] = it }
+        sangHistory.forEach { val id = stableId(it); if (!seen.containsKey(id)) seen[id] = it }
+        currentSong?.let { val id = stableId(it); if (!seen.containsKey(id)) seen[id] = it }
+        downloads.forEach { val id = stableId(it.song); if (!seen.containsKey(id)) seen[id] = it.song }
+        var cleaned = 0
+        seen.values.forEach { if (SongOkDownloadManager.purgeIfUntrustedCachedUrl(it, "startup")) cleaned++ }
+        if (cleaned > 0) {
+            Log.w(TAG, "Purged untrusted copyright caches on startup: $cleaned")
+            saveState()
+        }
+    }
+
+    /**
      * 使用 SongOkDownloadManager 下载歌曲到本地。
      */
     private fun downloadSong(song: Song, extraCallback: DownloadCallback? = null, storageChecked: Boolean = false) {
@@ -5696,6 +5818,7 @@ class MainActivity : AppCompatActivity() {
                     task.state = "下载中"
                     task.progress = 0
                     refreshSongAdapter()
+                    if (currentTabIndex == 4) renderSongList()
                     if (currentTabIndex == 6) loadDownloadedList()
                     if (currentSong?.equals(song) == true && playbackPreparing) updateDownloadProgress(song, 0)
                 })
@@ -5713,7 +5836,12 @@ class MainActivity : AppCompatActivity() {
                             break
                         }
                     }
-                    if (currentTabIndex == 6) loadDownloadedList()
+                    // 进度回调约每 250ms 一次：列表刷新按 400ms 节流，避免整屏重绘让焦点抖动。
+                    val now = System.currentTimeMillis()
+                    if (now - lastDownloadProgressUiAt >= 400L || progress >= 99) {
+                        lastDownloadProgressUiAt = now
+                        refreshSongAdapter()
+                    }
                     if (currentSong?.equals(song) == true && playbackPreparing) updateDownloadProgress(song, progress)
                 })
             }
@@ -5741,6 +5869,7 @@ class MainActivity : AppCompatActivity() {
                             "current=${currentSong?.let(::stableId)} preparing=$playbackPreparing path=$localPath",
                     )
                     if (shouldAddToQueue) addReadySongToQueue(song)
+                    if (currentTabIndex == 4) renderSongList()
                     if (currentTabIndex == 6) loadDownloadedList()
                     if (currentSong?.equals(song) == true && playbackPreparing) hideDownloadProgress()
                     if (!shouldAddToQueue && currentSong?.equals(song) == true && playbackPreparing) {
@@ -5751,6 +5880,14 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onDownloadFailed(song: Song, error: String) {
+                if (SongOkDownloadManager.isCopyrightError(error)) {
+                    // 版权受限歌曲：源站只给「加客服」提示视频，已在取址阶段拦下 → toast 并跳过。
+                    if (::stateDatabase.isInitialized) runCatching {
+                        stateDatabase.removeDownload(song)
+                    }
+                    main.post(Runnable { handleCopyrightSong(song) })
+                    return
+                }
                 if (extraCallback != null) extraCallback.onDownloadFailed(song, error)
                 if (::stateDatabase.isInitialized) runCatching {
                     stateDatabase.updateDownload(song, "failed", 0, error = error)
@@ -5765,6 +5902,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     refreshSongAdapter()
+                    if (currentTabIndex == 4) renderSongList()
                     if (currentTabIndex == 6) loadDownloadedList()
                     if (currentSong?.equals(song) == true) hideDownloadProgress()
                     if (wasPendingQueue) toast("下载失败，未加入已点：${song.title}")
@@ -8982,18 +9120,29 @@ class MainActivity : AppCompatActivity() {
         showSubPageShell("主页 / 已点")
         setupTabs()
         if (keyboardArea != null) keyboardArea!!.setVisibility(View.GONE)
-        listTitle!!.setText("已点歌曲 (" + orderQueue!!.size + ")")
         currentCategories.clear()
         currentCategoryIndex = 0
         browseMode = "ordered"
         browseParam = ""
         browsePage = 0
-        // 直接更新歌曲列表
+        // 已点页里同时展示「正在下载（尚未入队）」的歌，便于看到下载进度。
+        val ordered = orderedVisibleSongs()
+        listTitle!!.setText("已点歌曲 (" + ordered.size + ")")
         visibleSongs.clear()
-        visibleSongs.addAll(orderQueue)
+        visibleSongs.addAll(ordered)
         updateCategories()
         renderSongList()
         updateOrderBadge()
+    }
+
+    /** 已点页展示顺序：先是正在下载（尚未入队）的歌，再是已入队的歌。 */
+    private fun orderedVisibleSongs(): List<Song> {
+        val queuedIds = orderQueue.orEmpty().mapTo(HashSet()) { stableId(it) }
+        val downloading = downloads
+            .filter { SongOkDownloadManager.isDownloading(it.song) && !queuedIds.contains(stableId(it.song)) }
+            .map { it.song }
+            .distinctBy { stableId(it) }
+        return downloading + orderQueue.orEmpty()
     }
 
     /**
@@ -10267,7 +10416,7 @@ class MainActivity : AppCompatActivity() {
         val oldFocusedTop = focusedView?.top
         if (browseMode == "ordered") {
             visibleSongs.clear()
-            visibleSongs.addAll(orderQueue.orEmpty())
+            visibleSongs.addAll(orderedVisibleSongs())
         } else if (browseMode == "sang") {
             visibleSongs.clear()
             visibleSongs.addAll(sangHistory)
@@ -10367,7 +10516,10 @@ class MainActivity : AppCompatActivity() {
         when (browseMode) {
             "ordered" -> {
                 if (currentSong?.equals(song) == true) toast("正在播放: ${song.title}")
-                else moveQueuedSongToNext(song)
+                else if (orderQueue?.contains(song) != true && SongOkDownloadManager.isDownloading(song)) {
+                    val pct = SongOkDownloadManager.getDownloadProgress(song)
+                    toast("正在下载 ${song.title} ${pct}%，完成后自动加入已点")
+                } else moveQueuedSongToNext(song)
                 rendered = true
             }
             "downloads" -> addToQueue(song)
@@ -10393,7 +10545,15 @@ class MainActivity : AppCompatActivity() {
             toast("正在播放的歌曲不能删除")
             return
         }
-        orderQueue!!.remove(song)
+        val removedFromQueue = orderQueue!!.remove(song)
+        if (!removedFromQueue && SongOkDownloadManager.isDownloading(song)) {
+            // 已点页里「正在下载、尚未入队」的歌：删除 = 取消下载
+            val id = stableId(song)
+            pendingQueueSongIds.remove(id)
+            SongOkDownloadManager.cancelDownload(song)
+            downloads.removeAll { stableId(it.song) == id }
+            toast("已取消下载：${song.title}")
+        }
         persistRuntimeState()
         syncPlayerInfo()
         renderSongList()

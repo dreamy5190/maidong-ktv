@@ -210,7 +210,7 @@ $BT/apksigner verify 目标名.apk
 
 ### 版本号
 
-- `app/build.gradle`：`versionName "1.5.1"` / `versionCode 33`（18~21 被本机临时诊断包占用过）
+- `app/build.gradle`：`versionName "1.6.0"` / `versionCode 43`（18~21 被本机临时诊断包占用过）
 - App 内显示统一用纯版本号（不加 `(versionCode)` 括号）
 - ⚠️ **发布构建已开启 NewApi 闸门**（`lint { checkReleaseBuilds true; fatal += ['NewApi'] }`）：
   任何「调用了高于 `minSdk 21` 且未做版本守卫的 API」都会让 `assembleRelease` 直接失败。
@@ -323,27 +323,33 @@ $BT/apksigner verify 目标名.apk
     `NATIVE-SONG 全部源失败 编号=... 详情=token-fail|no-url|demo-or-mismatch`；
     桥侧另有 `JS-BRIDGE ...`（ready / KtvApi 未导出 / WebView 初始化失败 / 15s 未就绪）。
 - **JS 热更新**：改动 `ktv_api.js` 必须同步提升 `KTV_BRIDGE_API: N` 标记（JS 与 `KtvJsBridge.kt` 两处校验），否则设备仍用缓存旧脚本
-- **⚠️ 广告/错号地址只有一道闸门：`AdVideoFilter.isTrustedSongUrl(url, musicno)`**
-  （2026-09-26 事故：新设备点歌 7303235 拿到 `gz.ac16.vip` 的**广告视频并被当成歌曲下载播放**）。
+- **⚠️ 版权受限歌曲：源站只返回「加客服」提示视频，必须拦下并跳过**
+  （2026-09-26 事故：点歌 7303235 拿到 `gz.ac16.vip` 的提示/广告视频并被当成歌曲下载播放；
+  `6d58da5` 曾按需求移除全部过滤，结果有版权歌曲又播放了提示视频，2026-12-26 恢复闸门并改为跳过）。
   约定：
-  1. **任何来源**的播放地址都必须过这道闸门 —— JS 取址（`ktv_api.js` 的 `isDemoUrl`）、
-     原生兜底（`SongUrlResolver.isValidSongUrl`）、DB 回退（`SongApiClient.fetchFromDb`），
-     以及**最终兜底** `SongOkDownloadManager.buildDownloadUrl` 的成功分支。
-     只加在某一层必然漏：这次就是 JS 层的规则不认广告域名、且 Kotlin 的成功分支**完全没做校验**；
-  2. 判定三条：非 http(s)；命中广告特征（路径 `/ad_files/`、`my_ad_video`、**域名 `*.ac16.vip`**）；
-     **URL 里的 `.ts` 文件名必须等于点歌编号**（真源恒为 `/<musicno>.ts`，已实测
-     `txog.ktvsky.com` / `download.origjoy.com` 两个 CDN 域）。旧规则只比对"纯数字文件名"，
-     `my_ad_video.ts` 这类非数字名字直接漏过；
-  3. **内容校验挡不住广告**：广告视频能通过 `SongFileValidator`（≥6MB / ≥60s / TS 包完整），
-     所以"取址即校验"是唯一有效防线。一旦判定地址不可信，必须**同时删除已落盘的歌曲文件**
-     （`purgeCachedSongFile`），否则 `isDownloaded()` 会一直复用那个广告文件，广告反复播；
-  4. 历史遗留由 `SongOkDownloadManager.purgeInjectedAdDuplicatesOnce()` 在升级后清一次
-     （marker：`filesDir/ad_dup_purge_v1`），**只删「多首不同歌曲内容完全相同」的文件**：
-     广告对每首歌都下发同一个视频，所以它的特征是"多首歌共用同一段视频"；
-     **绝不能图省事直接清空整个歌曲目录**（1.4.10 这么干过，见下条）；
-  5. 回归测试 `app/src/test/java/com/local/ktv/AdVideoFilterTest.java` 用日志里的**真实 URL 形态**
-     锁住行为（含两个真源 CDN 域），改这块逻辑必须先让它通过。
-  - ⚠️ **文件名比对只在编号可信时启用**：`buildDownloadUrl` 里只有"从 `song.filename` 推出"的
+  1. **统一闸门**：`AdVideoFilter.isTrustedSongUrl(url, musicno)`，在
+     `SongOkDownloadManager.buildDownloadUrl`（缓存地址 + 新取址结果两条分支）与
+     `isDownloaded` / 启动清理里调用。JS 取址、原生兜底、DB 回退的结果最后都汇到这里，
+     **不要**只过滤某一层；
+  2. 判定：非 http(s)；广告/提示特征（路径 `/ad_files/`、`my_ad_video`、**域名 `*.ac16.vip`**）；
+     demo 特征（`wb66`/`demo` 关键字、纯 IP 主机、`pub-*.r2.dev/ss/`）；
+     **URL 里的媒体文件名（`.ts`/`.mp4` 等）必须等于点歌编号**（真源恒为 `/<musicno>.ts`，已实测
+     `txog.ktvsky.com` / `download.origjoy.com` 两个 CDN 域）；
+  3. **内容校验挡不住提示视频**：它能通过 `SongFileValidator`（≥6MB / ≥60s / TS 包完整），
+     所以"取址即校验"是唯一有效防线。判为不可信时必须**同时删除已落盘的歌曲文件**
+     （`SongOkDownloadManager.purgeCachedSongFile`），否则 `isDownloaded()` 会一直复用那个文件；
+  4. 判为不可信 = 版权受限：`buildDownloadUrl` 返回 `copyright=true` →
+     `onDownloadFailed(song, ERROR_COPYRIGHT)` → `MainActivity.handleCopyrightSong()`
+     弹 toast「《歌名》有版权限制，已跳过」：不进已点；若正处在播放位则由
+     `skipCurrentAfterCopyright()` 移除并推进到下一首（不记入已唱；已点清单为空时与「切歌」一致
+     转入公放随机续播）；
+  5. 旧版本会把提示视频缓存成歌曲文件：启动时 `purgeUntrustedCopyrightCaches()` 扫描
+     队列 / 已唱历史 / 当前曲 / 下载列表里持久化的 `downloadUrl`，不可信就删文件清地址；
+     另有 `SongOkDownloadManager.purgeLegacyAdDuplicatesOnce()` 后台按内容去重清一次
+     （marker：`filesDir/ad_dup_purge_v2`；广告对多首歌下发同一段视频，特征是"不同歌名、内容
+     完全相同"，正常歌曲内容不同不会被误删，**仍绝不能整目录清空**）；
+  6. 回归测试 `app/src/test/java/com/local/ktv/AdVideoFilterTest.java` 用真实 URL 形态锁住行为。
+  - ⚠️ **文件名比对只在编号可信时启用**：只有"从 `song.filename`（`<点歌编号>.ts/.ls`）推出"的
     点歌编号才传给 `isTrustedSongUrl`；`song.id` 可能是数据库主键，拿它比对会把**正常地址误杀**
     （表现为真源被判"文件名不符"→ 永远下不到歌）。
 - **⚠️ 本地歌曲缓存 = 公放曲库，绝不能整目录清空**（2026-09-26 新设备回归）：
@@ -451,6 +457,13 @@ $BT/apksigner verify 目标名.apk
      首页返回后**预热第 2 页**（把设备缓存捂热）、搜索期间暂停 1s 的状态轮询避免抢 I/O。
   ⚠️ 不要试图用「一次多取几页」来省请求：实测 `LIMIT 201` 的代价远高于 `LIMIT 21`
   （`name_full GLOB` 301 行 6.2s vs 21 行 0.7s，冷态），会把体验做得更差
+- **下载进度展示（网页端 + TV 端）**：手机点歌后歌曲要下载完才进「已点」，此前没有任何进度反馈。
+  现在：`GET /api/v1/state` 增加 `downloads`（进行中的下载任务：`id/title/singer/progress/state/current`），
+  `GET /api/v1/queue` 增加 `downloading`（**尚未入队**的下载中歌曲），`POST /api/v1/queue` 返回
+  `downloading` 布尔；网页端首页卡片（`#nowDownload`）、已点页（`#downloadingBlock`）、搜索/热歌行内
+  点歌按钮都会显示进度；TV 端 `SongListAdapter` 在目录/排行/已点行内显示小进度条+百分比，已点页
+  （`orderedVisibleSongs()`）会临时列出下载中的歌（删除=取消下载），`onDownloadProgress` 的列表刷新
+  **按 400ms 节流**（OkDownload 每 250ms 回调一次，避免整屏重绘让焦点抖动）。
 - **焦点填充与「纯色遮罩层」**：`TvFocusStyler.install()` 会把背景整体换成**不透明**红→橙渐变，
   作为遥控器焦点/按下的反馈（`prepareTvFocusableTree(window.decorView)` 与对话框的
   `installTree(decorView)` 会遍历整棵树施加）。按钮/Tab/卡片/list 行需要这个反馈；但

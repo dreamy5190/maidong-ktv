@@ -300,8 +300,8 @@ class KtvJsBridge(context: Context) {
     }
 
     private fun complete(requestId: String, url: String?) {
-        // 广告过滤已按需求全部移除(域名白名单 / demo 兜底 / AdVideoFilter 均已删除):
-        // 取址结果原样返回, 由下载层直接使用。
+        // 这里原样返回取址结果；版权提示视频/广告地址由下载前的统一闸门
+        // AdVideoFilter.isTrustedSongUrl 拦截并跳过（见 SongOkDownloadManager.buildDownloadUrl）。
         callbacks.remove(requestId)?.invoke(url)
     }
 

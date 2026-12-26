@@ -133,6 +133,7 @@ class SongListAdapter(
             setBackgroundResource(R.drawable.ott_bg_item)
             val info = songInfo(song, stacked = true)
             addView(info, LinearLayout.LayoutParams(0, dp(52), 1f))
+            if (state.downloading) addView(downloadProgress(state), LinearLayout.LayoutParams(-2, -2))
             if (!state.local || state.queued) {
                 addView(icon(if (state.queued) R.drawable.ic_order_song else R.drawable.ott_ic_download, null), LinearLayout.LayoutParams(dp(40), dp(40)))
             }
@@ -165,6 +166,7 @@ class SongListAdapter(
             }
             addView(badge, LinearLayout.LayoutParams(dp(47), dp(48)))
             addView(songInfo(song, stacked = false), LinearLayout.LayoutParams(0, dp(48), 1f))
+            if (state.downloading) addView(downloadProgress(state), LinearLayout.LayoutParams(-2, -2))
             if (!state.local || state.queued) {
                 addView(icon(if (state.queued) R.drawable.ic_order_song else R.drawable.ott_ic_download, null), LinearLayout.LayoutParams(dp(40), dp(40)))
             }
@@ -185,8 +187,11 @@ class SongListAdapter(
                 LinearLayout.LayoutParams(dp(47), dp(48)),
             )
             addView(songInfo(song, stacked = false), LinearLayout.LayoutParams(0, dp(48), 1f))
+            if (state.downloading) addView(downloadProgress(state), LinearLayout.LayoutParams(-2, -2))
             if (!state.current) {
-                addView(icon(R.drawable.ic_add_to_top) { callbacks.onTop(song) }, LinearLayout.LayoutParams(dp(36), dp(36)))
+                if (!state.downloading) {
+                    addView(icon(R.drawable.ic_add_to_top) { callbacks.onTop(song) }, LinearLayout.LayoutParams(dp(36), dp(36)))
+                }
                 addView(icon(R.drawable.ic_delete) { callbacks.onDelete(song) }, LinearLayout.LayoutParams(dp(36), dp(36)))
             }
             configureSongCard(this, song, index)
@@ -206,7 +211,11 @@ class SongListAdapter(
                     max = 100
                     progress = state.progress
                     progressDrawable = ContextCompat.getDrawable(context, R.drawable.bg_download_progress)
-                }, LinearLayout.LayoutParams(dp(90), dp(8)).apply { marginEnd = dp(6) })
+                }, LinearLayout.LayoutParams(dp(90), dp(8)).apply { marginEnd = dp(4) })
+                addView(
+                    text(" " + state.progress.coerceIn(0, 100) + "%", 11, Color.rgb(255, 213, 106), Gravity.CENTER),
+                    LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) },
+                )
             }
             when {
                 state.failed || state.paused -> addView(
@@ -235,6 +244,22 @@ class SongListAdapter(
         addView(songInfo(song, stacked = false), LinearLayout.LayoutParams(0, dp(48), 1f))
         addView(icon(R.drawable.ic_order_song) { callbacks.onPrimary(song) }, LinearLayout.LayoutParams(dp(36), dp(36)))
         configureSongCard(this, song, index)
+    }
+
+    /** 正在下载时显示的紧凑进度（小进度条 + 百分比），供目录/排行/已点行内使用。 */
+    private fun downloadProgress(state: SongRowState): View = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, 0, dp(4), 0)
+        addView(ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = state.progress.coerceIn(0, 100)
+            progressDrawable = ContextCompat.getDrawable(context, R.drawable.bg_download_progress)
+        }, LinearLayout.LayoutParams(dp(44), dp(8)))
+        addView(
+            text(" " + state.progress.coerceIn(0, 100) + "%", 11, Color.rgb(255, 213, 106), Gravity.CENTER),
+            LinearLayout.LayoutParams(-2, -2),
+        )
     }
 
     private fun songInfo(song: Song, stacked: Boolean): View = LinearLayout(context).apply {

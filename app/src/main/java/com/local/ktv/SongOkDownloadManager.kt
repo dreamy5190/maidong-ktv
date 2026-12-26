@@ -22,6 +22,13 @@ object SongOkDownloadManager {
     private const val MAX_NETWORK_RETRY = 8
     private const val MAX_RETRY_COUNT = 3
     private const val STALL_TIMEOUT_MS = 25_000L
+    /** 源站对版权受限歌曲返回「加客服」提示视频时的固定失败标识，UI 据此弹 toast 并跳过。 */
+    const val ERROR_COPYRIGHT = "版权限制"
+
+    @JvmStatic
+    fun isCopyrightError(error: String?): Boolean = error == ERROR_COPYRIGHT
+
+    private data class ResolvedUrl(val url: String, val copyright: Boolean = false)
 
     interface DownloadCallback {
         fun onDownloadStart(song: Song)
@@ -53,6 +60,8 @@ object SongOkDownloadManager {
 
     @JvmStatic
     fun isDownloaded(song: Song): Boolean {
+        // 旧版本可能把版权提示视频缓存成了歌曲文件；持久化的下载地址不可信就清掉缓存。
+        purgeIfUntrustedCachedUrl(song, "isDownloaded")
         val file = getLocalFile(song)
         if (file.exists()) {
             val inspection = SongFileValidator.inspect(file, SongFileValidator.requiresTransportStream(file))
@@ -105,13 +114,25 @@ object SongOkDownloadManager {
         }
         io.execute {
             try {
-                var url = buildDownloadUrl(song)
+                var resolved = buildDownloadUrl(song)
+                if (resolved.copyright) {
+                    pending.remove(key)
+                    callback?.onDownloadFailed(song, ERROR_COPYRIGHT)
+                    return@execute
+                }
+                var url = resolved.url
                 if (url.isEmpty()) {
                     // 首次下载偶发解析不到地址(JS 桥冷启动/节点瞬时抖动)。短暂退避后重试一次，
                     // 复现“手动重试即恢复”的体验，避免第一首歌一次性报失败。
                     Log.w(TAG, "First URL resolve failed for ${song.title}, retrying once")
                     Thread.sleep(1_200)
-                    url = buildDownloadUrl(song, forceRefresh = true)
+                    resolved = buildDownloadUrl(song, forceRefresh = true)
+                    if (resolved.copyright) {
+                        pending.remove(key)
+                        callback?.onDownloadFailed(song, ERROR_COPYRIGHT)
+                        return@execute
+                    }
+                    url = resolved.url
                 }
                 if (url.isEmpty()) {
                     pending.remove(key)
@@ -183,31 +204,152 @@ object SongOkDownloadManager {
             cause is java.io.InterruptedIOException
     }
 
-    private fun buildDownloadUrl(song: Song, forceRefresh: Boolean = false): String {
-        // 广告过滤已按需求全部移除: 缓存地址与取址结果原样使用, 不再校验域名/文件名。
-        val musicNoFromFile = song.filename?.removeSuffix(".ts")?.removeSuffix(".ls")?.takeIf { it.isNotBlank() }
+    /**
+     * 解析下载地址并过可信闸门（[AdVideoFilter.isTrustedSongUrl]）。
+     *
+     * 版权受限的歌曲，源站会返回一段「加客服」的提示视频地址（`*.ac16.vip` / `my_ad_video` /
+     * 文件名与点歌编号不符等）。提示视频能通过 [SongFileValidator] 的内容校验，
+     * 必须在取址阶段拦下，否则会被当成歌曲缓存并播放。
+     * 一旦判为不可信 → `copyright = true`，由调用方通知 UI 弹 toast 并跳过该歌。
+     */
+    private fun buildDownloadUrl(song: Song, forceRefresh: Boolean = false): ResolvedUrl {
+        val musicNoFromFile = musicNoFromFilename(song)
         val musicNo = musicNoFromFile ?: song.id
         if (!forceRefresh) {
-            song.downloadUrl?.takeIf(String::isNotBlank)?.let { cached -> return cached }
-        }
-        return SongApiClient.getSongDownloadUrl(musicNo).orEmpty().also { url ->
-            // 请求源 = 本次点歌实际命中的源(JS 上报); 取不到时留空。
-            val srcHost = SongApiClient.lastSongSourceHost()
-            if (url.isNotEmpty()) {
-                song.downloadUrl = url
-                val cdnHost = runCatching { java.net.URI(url).host }.getOrNull() ?: "unknown"
-                MiliLog.info(
-                    "点歌编号=$musicNo 标题=${song.title} 请求源=$srcHost 状态=成功 urlHost=$cdnHost",
-                )
-            } else {
-                Log.w(TAG, "Unable to get download URL: ${song.title}")
-                MiliLog.error(
-                    "点歌编号=$musicNo 标题=${song.title} 请求源=$srcHost 状态=失败 详情=无法生成下载地址",
-                )
-                ""
+            song.downloadUrl?.takeIf(String::isNotBlank)?.let { cached ->
+                if (AdVideoFilter.isTrustedSongUrl(cached, musicNoFromFile)) return ResolvedUrl(cached)
+                Log.w(TAG, "丢弃不可信的缓存地址(版权提示): ${song.title} -> $cached")
+                MiliLog.warn("SONG-NOTICE 丢弃不可信缓存地址 编号=$musicNo url=$cached")
+                song.downloadUrl = null
+                purgeCachedSongFile(song, "untrusted-cached-url")
             }
         }
+        val url = SongApiClient.getSongDownloadUrl(musicNo).orEmpty()
+        // 请求源 = 本次点歌实际命中的源(JS 上报); 取不到时留空。
+        val srcHost = SongApiClient.lastSongSourceHost()
+        if (url.isNotEmpty() && AdVideoFilter.isTrustedSongUrl(url, musicNoFromFile)) {
+            song.downloadUrl = url
+            val cdnHost = runCatching { java.net.URI(url).host }.getOrNull() ?: "unknown"
+            MiliLog.info(
+                "点歌编号=$musicNo 标题=${song.title} 请求源=$srcHost 状态=成功 urlHost=$cdnHost",
+            )
+            return ResolvedUrl(url)
+        }
+        if (url.isNotEmpty()) {
+            Log.w(TAG, "Untrusted URL rejected for ${song.title}: $url")
+            MiliLog.error(
+                "点歌编号=$musicNo 标题=${song.title} 请求源=$srcHost 状态=跳过 详情=版权提示/不可信地址 url=$url",
+            )
+            song.downloadUrl = null
+            purgeCachedSongFile(song, "copyright-notice-url")
+            return ResolvedUrl("", copyright = true)
+        }
+        Log.w(TAG, "Unable to get download URL: ${song.title}")
+        MiliLog.error(
+            "点歌编号=$musicNo 标题=${song.title} 请求源=$srcHost 状态=失败 详情=无法生成下载地址",
+        )
+        return ResolvedUrl("")
     }
+
+    /** 从 `song.filename`（`<点歌编号>.ts/.ls`）推出点歌编号；推不出时为 null。 */
+    private fun musicNoFromFilename(song: Song): String? =
+        song.filename?.removeSuffix(".ts")?.removeSuffix(".ls")?.takeIf { it.isNotBlank() }
+
+    /**
+     * 旧版本把「版权提示视频」当成歌曲缓存过：持久化的 `downloadUrl` 若不可信，
+     * 删除对应缓存文件并清空地址，让本次重新取址（随后会被版权闸门拦下并跳过）。
+     *
+     * @return true 表示确实清理了不可信缓存
+     */
+    @JvmStatic
+    fun purgeIfUntrustedCachedUrl(song: Song, reason: String): Boolean {
+        val url = song.downloadUrl?.takeIf(String::isNotBlank) ?: return false
+        if (AdVideoFilter.isTrustedSongUrl(url, musicNoFromFilename(song))) return false
+        Log.w(TAG, "Discarding untrusted cached url for ${song.title}: $url")
+        song.downloadUrl = null
+        purgeCachedSongFile(song, reason)
+        return true
+    }
+
+    /** 删除某首歌已落盘的文件（发现地址是版权提示/不可信时调用）。 */
+    @JvmStatic
+    fun purgeCachedSongFile(song: Song, reason: String) {
+        runCatching {
+            val file = getLocalFile(song)
+            if (file.exists()) {
+                val sizeMb = file.length() / 1024 / 1024
+                SongFileValidator.forget(file)
+                val deleted = file.delete()
+                MiliLog.warn(
+                    "SONG-NOTICE 清除可疑歌曲缓存 编号=${song.id} 原因=$reason " +
+                        "大小=${sizeMb}MB 已删除=$deleted",
+                )
+            }
+            song.path = null
+        }.onFailure { Log.w(TAG, "purge cached file failed: ${it.message}") }
+    }
+
+    /**
+     * 一次性清理旧版本（广告过滤被移除期间）缓存下来的「版权提示/广告」视频副本。
+     *
+     * 源站对版权受限歌曲下发的是同一个视频，旧版本会把它按 `<点歌编号>.ts` 分别缓存 ——
+     * 特征是「不同文件名、内容完全相同」。新版取址闸门（[AdVideoFilter.isTrustedSongUrl]）
+     * 已不会再产生这类文件；但升级前已落盘的副本未必都能靠持久化 `downloadUrl` 识别
+     * （曲库里重新点歌时 `downloadUrl` 为空），所以升级后按内容去重清一次。
+     * 正常歌曲内容各不相同，不会被误删；**绝不能整目录清空**（1.4.10 那样做过，见 AGENTS）。
+     *
+     * @return 删除的文件数（已清理过则返回 0）
+     */
+    @JvmStatic
+    fun purgeLegacyAdDuplicatesOnce(context: android.content.Context): Int {
+        val marker = File(context.filesDir, "ad_dup_purge_v2")
+        if (marker.exists()) return 0
+        var removed = 0
+        var groups = 0
+        runCatching {
+            val files = AppPaths.cloudSongsDir.listFiles().orEmpty()
+                .filter { it.isFile && it.extension.lowercase() in MEDIA_EXTENSIONS && it.length() > 0 }
+            files.groupBy { it.length() }
+                .filterValues { it.size >= 2 }
+                .forEach { (_, sameSize) ->
+                    sameSize.groupBy { headFingerprint(it) }
+                        .forEach { (fingerprint, duplicates) ->
+                            if (fingerprint != null && duplicates.size >= 2) {
+                                groups++
+                                duplicates.forEach { file ->
+                                    SongFileValidator.forget(file)
+                                    if (file.delete()) removed++
+                                }
+                            }
+                        }
+                }
+            marker.writeText("purged=${System.currentTimeMillis()} removed=$removed groups=$groups", Charsets.UTF_8)
+        }.onFailure { Log.w(TAG, "purge legacy ad duplicates failed: ${it.message}") }
+        if (removed > 0) {
+            MiliLog.warn(
+                "SONG-NOTICE 清理旧版版权提示视频副本 removed=$removed groups=$groups（多首歌共用同一段视频）",
+            )
+        }
+        return removed
+    }
+
+    private val MEDIA_EXTENSIONS = setOf("ts", "ls", "mp4", "mkv")
+
+    /** 文件头部 4MB 的 MD5，用于判定「同一段视频」（读全文件太慢）。 */
+    private fun headFingerprint(file: File): String? = runCatching {
+        val digest = java.security.MessageDigest.getInstance("MD5")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(1024 * 1024)
+            var total = 0
+            while (total < 4 * 1024 * 1024) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+                total += read
+            }
+        }
+        digest.digest().joinToString("") { "%02x".format(it) }
+    }.getOrNull()
 
     private fun startDownloadTask(song: Song, url: String, callback: DownloadCallback?, attempt: Int) {
         val key = songKey(song)
@@ -418,7 +560,15 @@ object SongOkDownloadManager {
         SongApiClient.clearTokenCache()
         io.execute {
             Thread.sleep((attempt * 750L).coerceAtMost(2_250L))
-            val url = runCatching { buildDownloadUrl(song, forceRefresh = true) }.getOrDefault("")
+            val resolved = runCatching { buildDownloadUrl(song, forceRefresh = true) }
+                .getOrDefault(ResolvedUrl(""))
+            if (resolved.copyright) {
+                pending.remove(key)
+                progress.remove(key)
+                callback?.onDownloadFailed(song, ERROR_COPYRIGHT)
+                return@execute
+            }
+            val url = resolved.url
             if (url.isEmpty()) {
                 if (attempt < MAX_RETRY_COUNT) {
                     retry(song, callback, attempt + 1, "refresh download URL failed")

@@ -202,7 +202,8 @@ object SongUrlResolver {
         }
     }
 
-    // 广告过滤已按需求全部移除: 原生取址结果(原 isTrustedSongUrl/wb66/IP/R2/文件名校验)不再拦截。
+    // 原生取址结果不在这里过滤：版权提示视频/广告地址统一由下载前的
+    // AdVideoFilter.isTrustedSongUrl（SongOkDownloadManager.buildDownloadUrl）拦截并跳过。
 
     private fun md5(text: String): String =
         MessageDigest.getInstance("MD5").digest(text.toByteArray(Charsets.UTF_8))

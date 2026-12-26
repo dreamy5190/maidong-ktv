@@ -1,11 +1,24 @@
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => document.querySelectorAll(selector);
 const uiState = {
-  page: 1, query: "", searchMode: "song", busy: false,
+  pageName: "remote", page: 1, query: "", searchMode: "song", busy: false,
   hotPage: 1, hotPageSize: 10, hotBusy: false,
   visible: true, connected: false, eqEnabled: false,
-  equalizer: null, searchAbort: null, searchKey: ""
+  equalizer: null, searchAbort: null, searchKey: "",
+  downloads: [], queueBusy: false, queueHtml: "", downloadingHtml: ""
 };
+
+function hideAppLoading() {
+  $("#appLoading")?.classList.add("hidden");
+}
+
+function loadingHtml(text) {
+  return `<div class="loading-row"><span class="spinner"></span><span>${escapeHtml(text)}</span></div>`;
+}
+
+function downloadProgressPercent(item) {
+  return Math.max(0, Math.min(99, Number(item && item.progress) || 0));
+}
 
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, (char) => ({
@@ -53,20 +66,68 @@ function songRow(song, queue = false, current = false, index = 0, ranking = fals
 }
 
 function openPage(name) {
+  uiState.pageName = name;
   $$("nav button,.page").forEach((element) => element.classList.remove("active"));
   $(`nav button[data-page="${name}"]`)?.classList.add("active");
   $("#" + name)?.classList.add("active");
-  if (name === "queue") loadQueue();
+  if (name === "queue") loadQueue(true);
   if (name === "search" && !$("#hotList").children.length) loadHot(1);
+}
+
+function downloadingRow(item) {
+  const progress = downloadProgressPercent(item);
+  return `<div class="song downloading" data-id="${escapeHtml(item.id)}">
+    <div class="song-index">↓</div>
+    <div class="info"><span class="downloading-tag">正在下载 ${progress}%</span><b>${escapeHtml(item.title)}</b><p>${escapeHtml(item.singer || "")}</p><div class="progress small"><i style="width:${progress}%"></i></div></div>
+  </div>`;
+}
+
+/** 有歌曲正在下载时在首页卡片显示进度（优先当前曲，其次最早开始的任务）。 */
+function renderHeroDownload(current, downloads) {
+  const box = $("#nowDownload");
+  if (!box) return;
+  const currentId = current && current.id;
+  let item = currentId ? downloads.find((d) => d.id === currentId) : null;
+  if (!item) item = downloads[0] || null;
+  if (!item) {
+    box.classList.add("hidden");
+    return;
+  }
+  const progress = downloadProgressPercent(item);
+  box.classList.remove("hidden");
+  $("#nowDownloadText").textContent = `正在下载《${item.title || ""}》 ${progress}%`;
+  $("#nowDownloadBar").style.width = progress + "%";
+}
+
+/** 搜索/热歌列表里，已点但还在下载的歌曲把「点歌」按钮切成下载进度。 */
+function syncDownloadButtons() {
+  const map = new Map((uiState.downloads || []).map((d) => [d.id, d]));
+  $$(".song .order").forEach((button) => {
+    const row = button.closest(".song");
+    const item = row ? map.get(row.dataset.id) : null;
+    if (item) {
+      button.textContent = `下载 ${downloadProgressPercent(item)}%`;
+      button.disabled = true;
+      button.classList.add("downloading");
+    } else if (button.classList.contains("downloading")) {
+      button.textContent = "已点";
+      button.classList.remove("downloading");
+    }
+  });
 }
 
 async function refresh() {
   try {
     const data = await api("/api/v1/state");
+    hideAppLoading();
     const current = data.current || {};
     const count = data.queueSize || 0;
+    const downloads = Array.isArray(data.downloads) ? data.downloads : [];
+    uiState.downloads = downloads;
     $("#nowTitle").textContent = current.title || "暂无歌曲";
     $("#nowSinger").textContent = current.singer || "请先点一首喜欢的歌";
+    renderHeroDownload(current, downloads);
+    syncDownloadButtons();
     $("#queueBadge b").textContent = count;
     $("#navCount").textContent = count;
     $("#navCount").classList.toggle("hidden", count === 0);
@@ -212,20 +273,24 @@ async function search(reset = true) {
     }
     // 同一关键词+同一搜索方式且结果已渲染 → 不重复请求设备(设备端也要查 1GB 曲库)。
     const key = `${uiState.searchMode}|${nextQuery}`;
-    if (key === uiState.searchKey && $("#results").childElementCount) {
+    if (key === uiState.searchKey && $("#results .song").length) {
       $("#searchResultBlock").scrollIntoView({ behavior: "smooth", block: "start" });
       return;
     }
     uiState.page = 1;
     uiState.query = nextQuery;
     uiState.searchKey = key;
-    $("#results").innerHTML = "";
+    $("#results").innerHTML = loadingHtml(uiState.searchMode === "singer" ? "正在搜索歌手…" : "正在搜索歌曲…");
     $("#searchResultBlock").classList.remove("hidden");
     $("#resultTitle").textContent = uiState.searchMode === "singer" ? "歌手搜索结果" : "歌曲搜索结果";
     $("#resultSummary").textContent = `正在搜索“${uiState.query}”`;
     $("#more").classList.add("hidden");
+    $("#more").disabled = true;
     if (uiState.searchAbort) uiState.searchAbort.abort();
     uiState.searchAbort = new AbortController();
+  } else {
+    $("#more").disabled = true;
+    $("#more").textContent = "加载中…";
   }
   const signal = uiState.searchAbort ? uiState.searchAbort.signal : undefined;
   const requestedPage = uiState.page;
@@ -233,8 +298,12 @@ async function search(reset = true) {
   try {
     const data = await api(`/api/v1/songs?q=${encodeURIComponent(uiState.query)}&type=${uiState.searchMode}&page=${requestedPage}&pageSize=20`, { signal });
     const rows = (data.songs || []).map((song, index) => songRow(song, false, false, (requestedPage - 1) * 20 + index)).join("");
-    if (rows) $("#results").insertAdjacentHTML("beforeend", rows);
-    else if (reset) $("#results").innerHTML = '<div class="empty">没有找到相关歌曲<br><small>请更换关键词后重试</small></div>';
+    if (reset) {
+      $("#results").innerHTML = rows || '<div class="empty">没有找到相关歌曲<br><small>请更换关键词后重试</small></div>';
+    } else if (rows) {
+      $("#results").insertAdjacentHTML("beforeend", rows);
+    }
+    syncDownloadButtons();
     $("#resultSummary").textContent = `“${uiState.query}”${data.hasMore ? "，还有更多" : ""}`;
     $("#more").classList.toggle("hidden", !data.hasMore);
     uiState.page = requestedPage + 1;
@@ -247,8 +316,21 @@ async function search(reset = true) {
     }
   } catch (error) {
     // 被下一次搜索取消属于正常情况, 不弹提示。
-    if (error && error.name !== "AbortError") toast(error.message);
-  } finally { uiState.busy = false; }
+    if (!error || error.name !== "AbortError") {
+      if (reset) {
+        $("#results").innerHTML = '<div class="empty compact">搜索失败<br><small>请稍后重试</small></div>';
+        $("#resultSummary").textContent = "搜索失败，请重试";
+      }
+      toast(error?.message || "搜索失败");
+    }
+  } finally {
+    // 只有「仍是当前这次搜索」时才恢复按钮，避免被新搜索 abort 的旧请求覆盖新请求状态。
+    if (!signal || (uiState.searchAbort && uiState.searchAbort.signal === signal)) {
+      uiState.busy = false;
+      $("#more").textContent = "加载更多歌曲";
+      $("#more").disabled = false;
+    }
+  }
 }
 
 async function loadHot(page) {
@@ -257,6 +339,7 @@ async function loadHot(page) {
   $("#hotPrev").disabled = true;
   $("#hotNext").disabled = true;
   $("#hotSummary").textContent = "正在加载…";
+  $("#hotList").innerHTML = loadingHtml("正在加载热歌排行…");
   try {
     const data = await api(`/api/v1/hot?page=${page}&pageSize=${uiState.hotPageSize}`);
     uiState.hotPage = data.page || page;
@@ -264,6 +347,7 @@ async function loadHot(page) {
     $("#hotList").innerHTML = songs.map((song, index) =>
       songRow(song, false, false, (uiState.hotPage - 1) * uiState.hotPageSize + index, true)
     ).join("") || '<div class="empty compact">暂无热歌排行</div>';
+    syncDownloadButtons();
     $("#hotPage").textContent = `第 ${uiState.hotPage} 页`;
     $("#hotSummary").textContent = songs.length ? `第 ${(uiState.hotPage - 1) * uiState.hotPageSize + 1}-${(uiState.hotPage - 1) * uiState.hotPageSize + songs.length} 名` : "暂无数据";
     $("#hotPrev").disabled = !data.hasPrevious;
@@ -278,13 +362,48 @@ async function loadHot(page) {
   } finally { uiState.hotBusy = false; }
 }
 
-async function loadQueue() {
+async function loadQueue(showLoading = false) {
+  if (uiState.queueBusy) return;
+  uiState.queueBusy = true;
+  const list = $("#queueList");
+  const downloadingList = $("#downloadingList");
+  if (showLoading && list && !uiState.queueHtml) {
+    list.innerHTML = loadingHtml("正在加载已点歌单…");
+    uiState.queueHtml = "";
+  }
   try {
     const data = await api("/api/v1/queue");
     const queue = data.queue || [];
-    $("#queueCount").textContent = `${queue.length} 首`;
-    $("#queueList").innerHTML = queue.map((song, index) => songRow(song, true, index === 0, index)).join("") || '<div class="empty">还没有点歌<br><small>去曲库选一首喜欢的歌吧</small></div>';
-  } catch (error) { toast(error.message); }
+    const downloading = data.downloading || [];
+    $("#queueCount").textContent = downloading.length
+      ? `${queue.length} 首 · 下载中 ${downloading.length}`
+      : `${queue.length} 首`;
+    const block = $("#downloadingBlock");
+    if (block) block.classList.toggle("hidden", downloading.length === 0);
+    const downloadingHtml = downloading.map(downloadingRow).join("");
+    if (downloadingList && uiState.downloadingHtml !== downloadingHtml) {
+      uiState.downloadingHtml = downloadingHtml;
+      downloadingList.innerHTML = downloadingHtml;
+    }
+    const summary = $("#downloadingSummary");
+    if (summary) summary.textContent = downloading.length ? `共 ${downloading.length} 首` : "";
+    const html = queue.map((song, index) => songRow(song, true, index === 0, index)).join("")
+      || (downloading.length
+        ? '<div class="empty compact">下载完成后会自动出现在这里</div>'
+        : '<div class="empty">还没有点歌<br><small>去曲库选一首喜欢的歌吧</small></div>');
+    if (list && uiState.queueHtml !== html) {
+      uiState.queueHtml = html;
+      list.innerHTML = html;
+    }
+  } catch (error) {
+    if (showLoading && list) {
+      uiState.queueHtml = "";
+      list.innerHTML = '<div class="empty compact">歌单加载失败<br><small>请稍后重试</small></div>';
+    }
+    if (showLoading) toast(error.message);
+  } finally {
+    uiState.queueBusy = false;
+  }
 }
 
 document.addEventListener("click", async (event) => {
@@ -305,22 +424,43 @@ document.addEventListener("click", async (event) => {
   }
   const row = button.closest(".song");
   if (row && button.classList.contains("order")) {
+    if (button.disabled) return;
+    const originalText = button.textContent;
+    button.disabled = true;
+    button.classList.add("loading");
+    button.textContent = "点歌中…";
     try {
-      await api("/api/v1/queue", { method: "POST", body: JSON.stringify({ songId: row.dataset.id }) });
-      button.textContent = "已点"; button.disabled = true; toast("已加入歌单"); refresh();
-    } catch (error) { toast(error.message); }
+      const data = await api("/api/v1/queue", { method: "POST", body: JSON.stringify({ songId: row.dataset.id }) });
+      button.classList.remove("loading");
+      if (data.downloading) {
+        button.textContent = "下载中";
+        toast("已点歌，正在下载，完成后自动加入歌单");
+      } else {
+        button.textContent = "已点";
+        toast("已加入歌单");
+      }
+      refresh();
+      if (uiState.pageName === "queue") loadQueue();
+    } catch (error) {
+      button.disabled = false;
+      button.classList.remove("loading");
+      button.textContent = originalText;
+      toast(error.message);
+    }
   }
   if (row && button.classList.contains("top")) {
+    button.disabled = true;
     try {
       await api("/api/v1/queue/" + encodeURIComponent(row.dataset.id), { method: "PATCH", body: "{}" });
       toast("已置顶为下一首"); loadQueue();
-    } catch (error) { toast(error.message); }
+    } catch (error) { button.disabled = false; toast(error.message); }
   }
   if (row && button.classList.contains("delete")) {
+    button.disabled = true;
     try {
       await api("/api/v1/queue/" + encodeURIComponent(row.dataset.id), { method: "DELETE" });
       toast("已从歌单移除"); loadQueue(); refresh();
-    } catch (error) { toast(error.message); }
+    } catch (error) { button.disabled = false; toast(error.message); }
   }
 });
 
@@ -346,6 +486,13 @@ $("#eqCollapse")?.addEventListener("click", () => {
 });
 document.addEventListener("visibilitychange", () => { uiState.visible = !document.hidden; if (uiState.visible) refresh(); });
 // 搜索进行中暂停状态轮询: 避免与设备端 1GB 曲库查询抢 I/O。
-window.setInterval(() => { if (uiState.visible && !uiState.busy) refresh(); }, 1000);
+window.setInterval(() => {
+  if (!uiState.visible || uiState.busy) return;
+  refresh();
+  // 已点页开着时同步刷新队列（下载完成/版权跳过会让条目变化）
+  if (uiState.pageName === "queue") loadQueue();
+}, 1000);
+// 兜底：首次加载失败或设备离线时也要收起全屏 loading，保留顶部的“连接中断”提示。
+window.setTimeout(hideAppLoading, 3000);
 refresh();
 loadHot(1);
