@@ -210,7 +210,7 @@ $BT/apksigner verify 目标名.apk
 
 ### 版本号
 
-- `app/build.gradle`：`versionName "1.6.0"` / `versionCode 43`（18~21 被本机临时诊断包占用过）
+- `app/build.gradle`：`versionName "1.6.1"` / `versionCode 44`（18~21 被本机临时诊断包占用过）
 - App 内显示统一用纯版本号（不加 `(versionCode)` 括号）
 - ⚠️ **发布构建已开启 NewApi 闸门**（`lint { checkReleaseBuilds true; fatal += ['NewApi'] }`）：
   任何「调用了高于 `minSdk 21` 且未做版本守卫的 API」都会让 `assembleRelease` 直接失败。
@@ -462,8 +462,11 @@ $BT/apksigner verify 目标名.apk
   `GET /api/v1/queue` 增加 `downloading`（**尚未入队**的下载中歌曲），`POST /api/v1/queue` 返回
   `downloading` 布尔；网页端首页卡片（`#nowDownload`）、已点页（`#downloadingBlock`）、搜索/热歌行内
   点歌按钮都会显示进度；TV 端 `SongListAdapter` 在目录/排行/已点行内显示小进度条+百分比，已点页
-  （`orderedVisibleSongs()`）会临时列出下载中的歌（删除=取消下载），`onDownloadProgress` 的列表刷新
-  **按 400ms 节流**（OkDownload 每 250ms 回调一次，避免整屏重绘让焦点抖动）。
+  （`orderedVisibleSongs()`）会临时列出下载中的歌（删除=取消下载）。
+  ⚠️ **下载进度回调绝不能 `notifyDataSetChanged`**：列表行视图是每次 `getView` 新建的，
+  下载期间每 400ms 重建会「选中别的歌立马被弹回正在下载的那一行」。进度回调必须用
+  `SongListAdapter.updateSongProgressInPlace()` 就地改进度条/百分比；只有状态跃迁
+  （开始/完成/失败/版权跳过）才整表刷新，且 `refreshSongAdapter()` 会记住并恢复焦点项。
 - **焦点填充与「纯色遮罩层」**：`TvFocusStyler.install()` 会把背景整体换成**不透明**红→橙渐变，
   作为遥控器焦点/按下的反馈（`prepareTvFocusableTree(window.decorView)` 与对话框的
   `installTree(decorView)` 会遍历整棵树施加）。按钮/Tab/卡片/list 行需要这个反馈；但

@@ -133,7 +133,7 @@ class SongListAdapter(
             setBackgroundResource(R.drawable.ott_bg_item)
             val info = songInfo(song, stacked = true)
             addView(info, LinearLayout.LayoutParams(0, dp(52), 1f))
-            if (state.downloading) addView(downloadProgress(state), LinearLayout.LayoutParams(-2, -2))
+            if (state.downloading) addView(downloadProgress(song, state), LinearLayout.LayoutParams(-2, -2))
             if (!state.local || state.queued) {
                 addView(icon(if (state.queued) R.drawable.ic_order_song else R.drawable.ott_ic_download, null), LinearLayout.LayoutParams(dp(40), dp(40)))
             }
@@ -166,7 +166,7 @@ class SongListAdapter(
             }
             addView(badge, LinearLayout.LayoutParams(dp(47), dp(48)))
             addView(songInfo(song, stacked = false), LinearLayout.LayoutParams(0, dp(48), 1f))
-            if (state.downloading) addView(downloadProgress(state), LinearLayout.LayoutParams(-2, -2))
+            if (state.downloading) addView(downloadProgress(song, state), LinearLayout.LayoutParams(-2, -2))
             if (!state.local || state.queued) {
                 addView(icon(if (state.queued) R.drawable.ic_order_song else R.drawable.ott_ic_download, null), LinearLayout.LayoutParams(dp(40), dp(40)))
             }
@@ -187,7 +187,7 @@ class SongListAdapter(
                 LinearLayout.LayoutParams(dp(47), dp(48)),
             )
             addView(songInfo(song, stacked = false), LinearLayout.LayoutParams(0, dp(48), 1f))
-            if (state.downloading) addView(downloadProgress(state), LinearLayout.LayoutParams(-2, -2))
+            if (state.downloading) addView(downloadProgress(song, state), LinearLayout.LayoutParams(-2, -2))
             if (!state.current) {
                 if (!state.downloading) {
                     addView(icon(R.drawable.ic_add_to_top) { callbacks.onTop(song) }, LinearLayout.LayoutParams(dp(36), dp(36)))
@@ -207,15 +207,7 @@ class SongListAdapter(
             addView(text((index + 1).toString(), 16, Color.WHITE, Gravity.CENTER), LinearLayout.LayoutParams(dp(47), dp(48)))
             addView(songInfo(song, stacked = false), LinearLayout.LayoutParams(0, dp(48), 1f))
             if (state.downloading) {
-                addView(ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
-                    max = 100
-                    progress = state.progress
-                    progressDrawable = ContextCompat.getDrawable(context, R.drawable.bg_download_progress)
-                }, LinearLayout.LayoutParams(dp(90), dp(8)).apply { marginEnd = dp(4) })
-                addView(
-                    text(" " + state.progress.coerceIn(0, 100) + "%", 11, Color.rgb(255, 213, 106), Gravity.CENTER),
-                    LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) },
-                )
+                addView(downloadProgress(song, state, barWidthDp = 90), LinearLayout.LayoutParams(-2, -2))
             }
             when {
                 state.failed || state.paused -> addView(
@@ -246,20 +238,59 @@ class SongListAdapter(
         configureSongCard(this, song, index)
     }
 
-    /** 正在下载时显示的紧凑进度（小进度条 + 百分比），供目录/排行/已点行内使用。 */
-    private fun downloadProgress(state: SongRowState): View = LinearLayout(context).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        setPadding(0, 0, dp(4), 0)
-        addView(ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = state.progress.coerceIn(0, 100)
-            progressDrawable = ContextCompat.getDrawable(context, R.drawable.bg_download_progress)
-        }, LinearLayout.LayoutParams(dp(44), dp(8)))
-        addView(
-            text(" " + state.progress.coerceIn(0, 100) + "%", 11, Color.rgb(255, 213, 106), Gravity.CENTER),
-            LinearLayout.LayoutParams(-2, -2),
-        )
+    /**
+     * 正在下载时显示的进度（小进度条 + 百分比），供目录/排行/已点/下载管理行内使用。
+     * 容器带 `PROGRESS_PREFIX + songKey` 的 tag，供 [updateSongProgressInPlace] 就地刷新
+     * （下载进度回调不能 notifyDataSetChanged，否则行视图重建会把遥控焦点弹回正在下载的行）。
+     */
+    private fun downloadProgress(song: Song, state: SongRowState, barWidthDp: Int = 44): View =
+        LinearLayout(context).apply {
+            tag = PROGRESS_PREFIX + songKey(song)
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            if (barWidthDp <= 44) setPadding(0, 0, dp(4), 0)
+            addView(ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
+                progress = state.progress.coerceIn(0, 100)
+                progressDrawable = ContextCompat.getDrawable(context, R.drawable.bg_download_progress)
+            }, LinearLayout.LayoutParams(dp(barWidthDp), dp(8)).apply { if (barWidthDp > 44) marginEnd = dp(4) })
+            addView(
+                text(" " + state.progress.coerceIn(0, 100) + "%", 11, Color.rgb(255, 213, 106), Gravity.CENTER),
+                LinearLayout.LayoutParams(-2, -2).apply { if (barWidthDp > 44) marginEnd = dp(6) },
+            )
+        }
+
+    /**
+     * 就地刷新列表当前可见行里某首歌的下载进度（只改进度条与百分比文案），
+     * 不触发 notifyDataSetChanged、不重建行视图，因此不会打断遥控焦点/滚动位置。
+     * @return 是否找到了这首歌的进度视图
+     */
+    fun updateSongProgressInPlace(list: View, song: Song, progress: Int): Boolean {
+        if (list !is ViewGroup) return false
+        val target = PROGRESS_PREFIX + songKey(song)
+        val pct = progress.coerceIn(0, 100)
+        var updated = false
+        fun visit(view: View) {
+            if (view.tag == target && view is ViewGroup) {
+                val bar = view.getChildAt(0) as? ProgressBar
+                val label = view.getChildAt(1) as? TextView
+                if (bar != null && bar.progress != pct) {
+                    bar.progress = pct
+                    updated = true
+                }
+                val value = " $pct%"
+                if (label != null && label.text?.toString() != value) {
+                    label.text = value
+                    updated = true
+                }
+                return
+            }
+            if (view is ViewGroup) {
+                for (i in 0 until view.childCount) visit(view.getChildAt(i))
+            }
+        }
+        for (i in 0 until list.childCount) visit(list.getChildAt(i))
+        return updated
     }
 
     private fun songInfo(song: Song, stacked: Boolean): View = LinearLayout(context).apply {
@@ -335,6 +366,7 @@ class SongListAdapter(
 
     companion object {
         const val FOCUS_PREFIX = "focus:song:"
+        const val PROGRESS_PREFIX = "progress:song:"
         private val SINGLE_COLUMN_MODES = setOf("rank", "ordered", "downloads", "sang")
 
         private fun songKey(song: Song): String =

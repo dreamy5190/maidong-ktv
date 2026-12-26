@@ -5728,9 +5728,9 @@ class MainActivity : AppCompatActivity() {
         }
         toast("《" + song.title.orEmpty() + "》有版权限制，已跳过")
         remoteStateVersion++
-        refreshSongAdapter()
-        if (currentTabIndex == 6) loadDownloadedList()
         if (isCurrent) {
+            refreshSongAdapter()
+            if (currentTabIndex == 6) loadDownloadedList()
             skipCurrentAfterCopyright(song)
         } else {
             val removed = orderQueue?.removeAll { stableId(it) == id } == true
@@ -5739,7 +5739,11 @@ class MainActivity : AppCompatActivity() {
                 renderQueue()
                 updateOrderBadge()
             }
-            if (currentTabIndex == 4) renderSongList()
+            when (currentTabIndex) {
+                4 -> renderSongList()
+                6 -> loadDownloadedList()
+                else -> refreshSongAdapter()
+            }
         }
     }
 
@@ -5817,9 +5821,11 @@ class MainActivity : AppCompatActivity() {
                         ?: DownloadTask(song).also { downloads.add(it) }
                     task.state = "下载中"
                     task.progress = 0
-                    refreshSongAdapter()
-                    if (currentTabIndex == 4) renderSongList()
-                    if (currentTabIndex == 6) loadDownloadedList()
+                    when (currentTabIndex) {
+                        4 -> renderSongList()
+                        6 -> loadDownloadedList()
+                        else -> refreshSongAdapter()
+                    }
                     if (currentSong?.equals(song) == true && playbackPreparing) updateDownloadProgress(song, 0)
                 })
             }
@@ -5836,11 +5842,12 @@ class MainActivity : AppCompatActivity() {
                             break
                         }
                     }
-                    // 进度回调约每 250ms 一次：列表刷新按 400ms 节流，避免整屏重绘让焦点抖动。
+                    // 进度回调约每 250ms 一次：按 400ms 节流，且只就地改进度条/百分比（不重建列表，
+                    // 否则重建行视图会把遥控焦点拉回正在下载的那一行）。
                     val now = System.currentTimeMillis()
                     if (now - lastDownloadProgressUiAt >= 400L || progress >= 99) {
                         lastDownloadProgressUiAt = now
-                        refreshSongAdapter()
+                        refreshSongProgressInPlace(song, progress)
                     }
                     if (currentSong?.equals(song) == true && playbackPreparing) updateDownloadProgress(song, progress)
                 })
@@ -5861,7 +5868,6 @@ class MainActivity : AppCompatActivity() {
                     song.path = localPath
                     // 立刻进公放候选缓存：不必等下次预热扫描，新下载的歌马上能被随机到。
                     randomCandidates[stableId(song)] = song
-                    refreshSongAdapter()
                     val shouldAddToQueue = pendingQueueSongIds.remove(stableId(song))
                     Log.i(
                         TAG,
@@ -5869,8 +5875,11 @@ class MainActivity : AppCompatActivity() {
                             "current=${currentSong?.let(::stableId)} preparing=$playbackPreparing path=$localPath",
                     )
                     if (shouldAddToQueue) addReadySongToQueue(song)
-                    if (currentTabIndex == 4) renderSongList()
-                    if (currentTabIndex == 6) loadDownloadedList()
+                    when (currentTabIndex) {
+                        4 -> renderSongList()
+                        6 -> loadDownloadedList()
+                        else -> refreshSongAdapter()
+                    }
                     if (currentSong?.equals(song) == true && playbackPreparing) hideDownloadProgress()
                     if (!shouldAddToQueue && currentSong?.equals(song) == true && playbackPreparing) {
                         switchToLocalPlayback(song)
@@ -5901,9 +5910,11 @@ class MainActivity : AppCompatActivity() {
                             break
                         }
                     }
-                    refreshSongAdapter()
-                    if (currentTabIndex == 4) renderSongList()
-                    if (currentTabIndex == 6) loadDownloadedList()
+                    when (currentTabIndex) {
+                        4 -> renderSongList()
+                        6 -> loadDownloadedList()
+                        else -> refreshSongAdapter()
+                    }
                     if (currentSong?.equals(song) == true) hideDownloadProgress()
                     if (wasPendingQueue) toast("下载失败，未加入已点：${song.title}")
                 })
@@ -10397,11 +10408,61 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * 轻量刷新当前歌曲列表 Adapter (不重建), 用于下载状态变更后即时更新 UI。
+     * notifyDataSetChanged 会重建行视图，这里记下当前焦点项并在布局后恢复，
+     * 避免焦点被弹回列表第一项（下载中的歌在「已点」页排在最前面）。
      */
     private fun refreshSongAdapter() {
-        modernSongAdapter?.let { adapter ->
-            if (songList?.adapter === adapter) adapter.notifyDataSetChanged()
+        val list = songList ?: return
+        val adapter = modernSongAdapter ?: return
+        if (list.adapter !== adapter) return
+        val focusedMarker = window.decorView.findFocus()
+            ?.takeIf { isDescendantOf(it, list) }
+            ?.focusMarker()
+            ?.takeIf { it.startsWith(SongListAdapter.FOCUS_PREFIX) }
+        adapter.notifyDataSetChanged()
+        if (focusedMarker != null) {
+            list.post { restoreSongListFocus(list, adapter, focusedMarker) }
         }
+    }
+
+    /** 在 notifyDataSetChanged 之后把遥控焦点恢复到原先聚焦的歌曲卡片上。 */
+    private fun restoreSongListFocus(
+        list: android.widget.ListView,
+        adapter: SongListAdapter,
+        focusedMarker: String,
+    ) {
+        if (list.adapter !== adapter) return
+        val position = adapter.adapterPositionFor(focusedMarker) ?: return
+        val target = rowAt(list, position)?.let { findViewByFocusMarker(it, focusedMarker) }
+        if (target != null) {
+            target.requestFocus()
+            return
+        }
+        // 目标行不在可视区（列表滚动过）：先滚到该行再恢复焦点。
+        list.setSelection(position)
+        list.post {
+            if (list.adapter !== adapter) return@post
+            val restored = rowAt(list, position)?.let { findViewByFocusMarker(it, focusedMarker) }
+            if (restored != null) restored.requestFocus()
+        }
+    }
+
+    private fun rowAt(list: ListView, position: Int): View? {
+        val index = position - list.firstVisiblePosition
+        if (index < 0 || index >= list.childCount) return null
+        return list.getChildAt(index)
+    }
+
+    /**
+     * 下载进度回调的轻量刷新：只就地更新列表里这首歌已渲染的进度条/百分比，不重建行视图。
+     * 之前这里调 refreshSongAdapter()（notifyDataSetChanged），下载期间每 400ms 重建一次列表，
+     * 遥控焦点移到别的歌上会立刻被拉回正在下载的那一行。
+     */
+    private fun refreshSongProgressInPlace(song: Song, progress: Int) {
+        val list = songList ?: return
+        val adapter = modernSongAdapter ?: return
+        if (list.adapter !== adapter) return
+        adapter.updateSongProgressInPlace(list, song, progress)
     }
 
     /**
