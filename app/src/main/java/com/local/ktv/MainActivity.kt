@@ -29,7 +29,6 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -3175,6 +3174,7 @@ class MainActivity : AppCompatActivity() {
         val root = library.rootDir
         val importRoot = library.importDir
         val message = ("歌曲目录：" + root.getAbsolutePath()
+                + "\n下载目录：" + downloadedSongDirectory().getAbsolutePath()
                 + "\n可用空间：" + formatSize(root.getFreeSpace())
                 + "\n导入目录：" + importRoot.getAbsolutePath()
                 + "\n录音目录：" + recordDir().getAbsolutePath()
@@ -6606,8 +6606,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** 当前获得焦点的歌曲卡片对应的歌曲（遥控器「更多」键打开操作面板用）。 */
+    private fun focusedSongForActions(): Song? {
+        val marker = window.decorView.findFocus()?.focusMarker() ?: return null
+        if (!marker.startsWith(SongListAdapter.FOCUS_PREFIX)) return null
+        val key = marker.removePrefix(SongListAdapter.FOCUS_PREFIX)
+        return visibleSongs.firstOrNull { SongListAdapter.songKey(it) == key }
+    }
+
     private fun showSongActions(song: Song) {
-        val hasLocalFile = hasValidLocalSongFile(song)
+        val hasLocalFile = hasLocalSongFile(song)
         val isFavorite = store.isFavorite(song)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -6683,14 +6691,17 @@ class MainActivity : AppCompatActivity() {
         dialog.showForTv(afterShow = { actions.getChildAt(0)?.requestFocus() })
     }
 
-    private fun hasValidLocalSongFile(song: Song): Boolean {
-        val direct = song.path?.let(::File)
-        if (direct != null && SongFileValidator.inspect(
-                direct,
-                SongFileValidator.requiresTransportStream(direct),
-            ).valid
-        ) return true
-        return isDownloaded(song)
+    /**
+     * 是否可以删除本地文件：只看「文件是否真的存在」。
+     *
+     * 不要用 SongFileValidator 的内容校验（≥6MB、TS ≥60s）来卡删除入口 —— 本地导入的
+     * 小文件/短片段会被判成"不是有效歌曲"，但用户仍然应该能把它删掉。
+     */
+    private fun hasLocalSongFile(song: Song): Boolean {
+        val direct = song.path?.takeIf { it.isNotEmpty() }?.let(::File)
+        if (direct != null && direct.isFile) return true
+        if (song.filename.isNullOrEmpty()) return false
+        return SongOkDownloadManager.getLocalFile(song).isFile
     }
 
     private fun confirmDeleteLocalFile(song: Song) {
@@ -9346,6 +9357,12 @@ class MainActivity : AppCompatActivity() {
                     forceDatabaseSync()
                 },
                 SettingsEntry(R.drawable.ott_ic_data_setting, "U盘加歌", "扫描U盘内按规定命名的歌曲文件，并添加到曲库中", "立即加歌") { toast("未检测到U盘") },
+                SettingsEntry(
+                    R.drawable.ott_ic_setting_storage_space,
+                    "歌曲存储位置",
+                    AppPaths.songStorageSummary(),
+                    "选择",
+                ) { showSongStorageDialog() },
                 SettingsEntry(R.drawable.ott_ic_setting_storage_space, "预留存储空间", "当前 ${String.format(Locale.ROOT, "%.1f", reserveStorageGb)} GB") { showReserveStorageDialog() },
                 SettingsEntry(R.drawable.ott_ic_data_reset, "自动删歌", "当剩余存储空间低于预留空间时，自动删除最久未使用的歌曲", action = {
                     autoDeleteSongs = !autoDeleteSongs
@@ -9446,7 +9463,7 @@ class MainActivity : AppCompatActivity() {
     private fun networkStatusText(): String = if (isNetworkConnected()) "已连接" else "未连接"
 
     private fun storageStatusText(): String {
-        val root = Environment.getExternalStorageDirectory()
+        val root = AppPaths.cloudSongsDir
         return "可用 ${formatSize(root.usableSpace)} / 总计 ${formatSize(root.totalSpace)}"
     }
 
@@ -9562,10 +9579,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearDownloadedFilesOnBoot() {
-        downloadedSongDirectory().listFiles().orEmpty().forEach { file ->
-            if (file.isFile) {
-                cleanupSidecars(file)
-                runCatching { file.delete() }
+        AppPaths.cloudSongDirs().forEach { dir ->
+            dir.listFiles().orEmpty().forEach { file ->
+                if (file.isFile) {
+                    cleanupSidecars(file)
+                    runCatching { file.delete() }
+                }
             }
         }
         downloads.clear()
@@ -9863,6 +9882,119 @@ class MainActivity : AppCompatActivity() {
                 if (autoDeleteSongs) enforceStorageReserve(showResult = true)
                 showSettingsSection(1, false)
             }.create().showForTv()
+    }
+
+    /**
+     * 「歌曲存储位置」设置：列出默认存储与检测到的 U 盘/外置存储，也可手填其他路径。
+     *
+     * 探测必须在后台线程做：`/storage` 里的失效挂载点可能让目录遍历阻塞（见 AGENTS 约定）。
+     */
+    private fun showSongStorageDialog() {
+        Thread({
+            val volumes = scanWithTimeout(4_000L) { AppPaths.externalVolumeRoots(this) }.orEmpty()
+            main.post {
+                if (!isFinishing && !isDestroyed) showSongStorageChoices(volumes)
+            }
+        }, "ktv-storage-scan").apply { isDaemon = true }.start()
+    }
+
+    private fun storageFreeSpaceText(dir: File): String = runCatching {
+        val usable = dir.usableSpace
+        if (usable > 0) "  可用 ${formatSize(usable)}" else ""
+    }.getOrDefault("")
+
+    private fun showSongStorageChoices(volumes: List<File>) {
+        val defaultRoot = AppPaths.defaultRoot()
+        val currentRoot = AppPaths.songRoot.absolutePath
+        val configured = AppPaths.configuredSongStoragePath()
+        fun currentMark(path: String): String = if (path == currentRoot) "  （当前）" else ""
+        // label to path; 空串=默认存储, CUSTOM_STORAGE_PATH_MARKER=手填路径
+        val choices = mutableListOf<Pair<String, String>>()
+        choices += (
+            "默认存储（内部存储）  ${defaultRoot.absolutePath}" +
+                storageFreeSpaceText(defaultRoot) + currentMark(defaultRoot.absolutePath)
+            ) to ""
+        volumes.forEach { volume ->
+            val target = File(volume, "MaidongKTV")
+            val path = target.absolutePath
+            val free = storageFreeSpaceText(if (target.isDirectory) target else volume)
+            choices += ("U盘/外置  $path$free${currentMark(path)}") to path
+        }
+        // 手填过的自定义路径即使当前未挂载（回退默认）也列出来，方便用户看到/重选。
+        if (configured.isNotEmpty() && choices.none { it.second == configured }) {
+            val state = if (configured == currentRoot) "  （当前）" else "  （未挂载，当前回退默认）"
+            choices += ("自定义  $configured$state") to configured
+        }
+        choices += "自定义路径…" to CUSTOM_STORAGE_PATH_MARKER
+        val labels = choices.map { it.first }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("歌曲存储位置")
+            .setMessage("新下载的歌曲与本地歌曲会保存到所选位置；原位置已下载的歌曲仍可继续播放。")
+            .setItems(labels) { _, which ->
+                val choice = choices.getOrNull(which) ?: return@setItems
+                if (choice.second == CUSTOM_STORAGE_PATH_MARKER) {
+                    showSongStorageCustomPathDialog()
+                } else {
+                    applySongStorageChange(choice.second)
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .create().showForTv()
+    }
+
+    private fun showSongStorageCustomPathDialog() {
+        val input = EditText(this)
+        input.setSingleLine(true)
+        input.setHint("/storage/usbdisk/MaidongKTV")
+        input.setText(
+            AppPaths.configuredSongStoragePath().ifEmpty { AppPaths.defaultRoot().absolutePath },
+        )
+        AlertDialog.Builder(this)
+            .setTitle("自定义存储路径")
+            .setMessage("填写歌曲存储目录的完整路径（留空恢复默认）。该目录下会创建 songs 与 video/cloud-song。")
+            .setView(input)
+            .setPositiveButton("保存") { _, _ ->
+                applySongStorageChange(input.getText().toString().trim())
+            }
+            .setNegativeButton("取消", null)
+            .create().showForTv(DialogInterface.BUTTON_POSITIVE)
+    }
+
+    /** 应用新的歌曲存储位置（空串=恢复默认）。写盘/建目录放后台线程。 */
+    private fun applySongStorageChange(path: String?) {
+        val previousRoot = AppPaths.songRoot.absolutePath
+        io.execute {
+            val ok = runCatching { AppPaths.setSongStorageRoot(this, path) }.getOrDefault(false)
+            val newRoot = AppPaths.songRoot.absolutePath
+            if (!ok) {
+                main.post {
+                    toast("该位置不可写，请检查存储权限或换一个目录")
+                    if (browseMode == "settings_section") showSettingsSection(1, false)
+                }
+                return@execute
+            }
+            MiliLog.notice(
+                "STORAGE song-root changed from=$previousRoot to=$newRoot" +
+                    " configured=${AppPaths.configuredSongStoragePath()}",
+            )
+            main.post {
+                if (newRoot == previousRoot) {
+                    if (browseMode == "settings_section") showSettingsSection(1, false)
+                    return@post
+                }
+                // 公放候选缓存里记的是旧目录的歌曲路径，切换后清空并重新预热。
+                resetRandomCandidates()
+                toast("歌曲存储位置已切换：$newRoot")
+                if (browseMode == "settings_section") showSettingsSection(1, false)
+            }
+        }
+    }
+
+    private fun resetRandomCandidates() {
+        randomCandidates.clear()
+        randomCandidatesPrimed = false
+        randomCandidatesPriming = false
+        primeRandomCandidates()
     }
 
     private fun showAudioSyncDialog() {
@@ -10638,20 +10770,36 @@ class MainActivity : AppCompatActivity() {
             return
         }
         SongOkDownloadManager.cancelDownload(song)
-        val files = listOfNotNull(song.path?.let(::File), SongOkDownloadManager.getLocalFile(song))
-            .distinctBy { it.absolutePath }
+        val files = listOfNotNull(
+            song.path?.takeIf { it.isNotEmpty() }?.let(::File),
+            if (song.filename.isNullOrEmpty()) null else SongOkDownloadManager.getLocalFile(song),
+        ).distinctBy { it.absolutePath }
         io.execute {
+            val deletedPaths = ArrayList<String>()
             val failed = files.filter { file ->
                 if (!file.exists()) return@filter false
                 cleanupSidecars(file)
-                !runCatching { file.delete() }.getOrDefault(false)
+                val deleted = runCatching { file.delete() }.getOrDefault(false)
+                if (deleted) deletedPaths += file.absolutePath
+                !deleted
             }
             if (failed.isEmpty()) {
                 song.path = null
                 runCatching { stateDatabase.removeDownload(song) }
                 main.post {
                     downloads.removeAll { stableId(it.song) == stableId(song) }
-                    if (browseMode == "downloads") loadDownloadedList() else reloadCurrentBrowsePage()
+                    randomCandidates.remove(stableId(song))
+                    // 内存里的本地曲库缓存不会自己失效：不移除的话，已删歌曲还会留在列表里。
+                    deletedPaths.forEach { library.forgetLocalFile(it) }
+                    when {
+                        browseMode == "downloads" -> loadDownloadedList()
+                        browseMode == "local" -> reloadCurrentBrowsePage()
+                        songAdapter != null && songList?.adapter === songAdapter -> {
+                            visibleSongs.removeAll { stableId(it) == stableId(song) }
+                            renderSongs()
+                        }
+                        else -> reloadCurrentBrowsePage()
+                    }
                     toast("已删除本地文件")
                 }
             } else {
@@ -10691,6 +10839,10 @@ class MainActivity : AppCompatActivity() {
         when (browseMode) {
             "singer_list" -> loadSingerList(browseParam, activeSearchQuery)
             "local" -> loadLocalCatalogPage()
+            "favorites" -> loadFavorites()
+            "ordered" -> loadOrderedList()
+            "sang" -> loadSangHistory()
+            "downloads" -> loadDownloadedList()
             "category_list" -> loadCategoryPlaylistPage(activeSearchQuery)
             "tag_group" -> loadTagGroupPage(browseParam.orEmpty())
             "keyword_playlist" -> showKeywordPlaylistPage(browseParam.orEmpty())
@@ -11043,6 +11195,16 @@ class MainActivity : AppCompatActivity() {
             if ((center || direction) && fullScreenChromeVisible) {
                 main.removeCallbacks(hideFullScreenChromeRunnable)
                 main.postDelayed(hideFullScreenChromeRunnable, 5000L)
+            }
+        }
+        if (code == KeyEvent.KEYCODE_MENU) {
+            // 遥控器「更多/菜单」键：对当前聚焦的歌曲卡片打开操作面板（收藏/置顶/删除文件）。
+            // 列表卡片是单一焦点目标（descendantFocusability=BLOCK_DESCENDANTS），行内「⋯」
+            // 只对触摸有效；遥控器用这个键或长按确定键打开同一面板。
+            val focusedSong = focusedSongForActions()
+            if (focusedSong != null) {
+                showSongActions(focusedSong)
+                return true
             }
         }
         if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || code == KeyEvent.KEYCODE_SPACE) {
@@ -11445,6 +11607,8 @@ class MainActivity : AppCompatActivity() {
         private const val PREFS = "ktv"
         private const val KEY_CATALOG_URL = "catalog_url"
         private const val KEY_SHOW_MOBILE_QR = "show_mobile_qr"
+        /** 「歌曲存储位置」对话框里"自定义路径…"选项的标记值（不可能与真实路径冲突）。 */
+        private const val CUSTOM_STORAGE_PATH_MARKER = "__custom_song_storage_path__"
         private const val REQUEST_MIC_PERMISSION = 12
 
         private const val TAG = "MainActivity"

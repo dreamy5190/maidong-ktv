@@ -643,14 +643,35 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
             "ORDER BY s.rec_score DESC, s.local_hot_score DESC, s.hot_score DESC"
 
         @JvmStatic
-        fun resolveSongFilePath(song: Song?): String {
+        fun resolveSongFilePath(song: Song?): String =
+            resolveSongFilePath(song, AppPaths.songRoot, AppPaths.root)
+
+        /**
+         * 解析歌曲文件的本地路径。
+         *
+         * 歌曲存储位置可在设置里切换到 U 盘/自定义目录（[AppPaths.songRoot]）。曲库 DB 的
+         * `songs.path` 是相对目录（如 `video/cloud-song`），因此先按当前歌曲根目录解析，
+         * 找不到再回退到默认应用根目录（切换位置之前下载的旧文件仍可播放）。
+         */
+        @JvmStatic
+        fun resolveSongFilePath(song: Song?, songRoot: File, appRoot: File): String {
             if (song == null) return ""
             song.dbPath?.takeIf(String::isNotEmpty)?.let { path ->
                 val relative = path.trimStart('/')
-                return File(File(AppPaths.root, relative), song.filename.orEmpty()).absolutePath
+                val filename = song.filename.orEmpty()
+                val bases = if (songRoot.absolutePath == appRoot.absolutePath) {
+                    listOf(songRoot)
+                } else {
+                    listOf(songRoot, appRoot)
+                }
+                val existing = bases.asSequence()
+                    .map { File(File(it, relative), filename) }
+                    .firstOrNull { it.exists() }
+                return (existing ?: File(File(songRoot, relative), filename)).absolutePath
             }
             return song.filename?.takeIf(String::isNotEmpty)?.let { filename ->
-                File(AppPaths.cloudSongsDir, filename).absolutePath
+                val cloudDir = File(File(songRoot, "video"), CLOUD_SONG_DIR)
+                File(cloudDir, filename).absolutePath
             }.orEmpty()
         }
 
@@ -659,7 +680,7 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
             filename?.takeIf(String::isNotEmpty)?.let { "$VIDEO_ROOT/$CLOUD_SONG_DIR/$it" }.orEmpty()
 
         @JvmStatic
-        fun songDirectories(): List<File> = listOf(AppPaths.cloudSongsDir)
+        fun songDirectories(): List<File> = AppPaths.cloudSongDirs()
 
         @JvmStatic
         fun defaultDbFile(): File = AppPaths.databaseFile

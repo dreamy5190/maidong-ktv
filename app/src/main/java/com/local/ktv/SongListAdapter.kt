@@ -137,7 +137,9 @@ class SongListAdapter(
             if (!state.local || state.queued) {
                 addView(icon(if (state.queued) R.drawable.ic_order_song else R.drawable.ott_ic_download, null), LinearLayout.LayoutParams(dp(40), dp(40)))
             }
-            addView(icon(R.drawable.ott_ic_more, null), LinearLayout.LayoutParams(dp(40), dp(40)))
+            // 「更多」= 歌曲操作面板（收藏/置顶/删除文件等）；之前是纯装饰图标，点了没反应，
+            // 触摸屏用户因此找不到删除本地歌曲的入口。
+            addView(icon(R.drawable.ott_ic_more) { callbacks.onMore(song) }, LinearLayout.LayoutParams(dp(40), dp(40)))
             configureSongCard(this, song, songIndex)
             if (songIndex >= columns) nextFocusUpId = cardId(songIndex - columns)
             if (column == 1) nextFocusLeftId = cardId(songIndex - 1)
@@ -170,7 +172,7 @@ class SongListAdapter(
             if (!state.local || state.queued) {
                 addView(icon(if (state.queued) R.drawable.ic_order_song else R.drawable.ott_ic_download, null), LinearLayout.LayoutParams(dp(40), dp(40)))
             }
-            addView(icon(R.drawable.ott_ic_more, null), LinearLayout.LayoutParams(dp(40), dp(40)))
+            addView(icon(R.drawable.ott_ic_more) { callbacks.onMore(song) }, LinearLayout.LayoutParams(dp(40), dp(40)))
             configureSongCard(this, song, index)
         }
     }
@@ -369,7 +371,8 @@ class SongListAdapter(
         const val PROGRESS_PREFIX = "progress:song:"
         private val SINGLE_COLUMN_MODES = setOf("rank", "ordered", "downloads", "sang")
 
-        private fun songKey(song: Song): String =
+        /** 行焦点标记里用的歌曲 key；MainActivity 的遥控器「更多」键处理也靠它反查歌曲。 */
+        fun songKey(song: Song): String =
             (song.id ?: song.dbId ?: song.filename ?: "${song.title}|${song.singer}").toString()
     }
 }

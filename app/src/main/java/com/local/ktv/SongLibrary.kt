@@ -5,8 +5,9 @@ import java.io.File
 import java.util.Locale
 
 class SongLibrary {
-    @JvmField val rootDir = AppPaths.songsDir
-    @JvmField val importDir = AppPaths.importDir
+    // 歌曲目录可在设置里切换（U 盘/自定义路径），必须每次从 AppPaths 取，不能在构造时固定。
+    val rootDir: File get() = AppPaths.songsDir
+    val importDir: File get() = AppPaths.importDir
     private val indexFile = AppPaths.catalogFile
     private val localSongs = mutableListOf<Song>()
     private val remoteSongs = mutableListOf<Song>()
@@ -56,6 +57,12 @@ class SongLibrary {
     fun clearRemoteCache(): Boolean {
         remoteSongs.clear()
         return indexFile.exists() && indexFile.delete()
+    }
+
+    /** 本地文件被删除后，从内存曲库缓存中移除该条目（避免本地列表继续显示已删歌曲）。 */
+    fun forgetLocalFile(path: String?) {
+        if (path.isNullOrEmpty()) return
+        localSongs.removeAll { it.path == path }
     }
 
     fun allSongs(): List<Song> = localSongs + remoteSongs

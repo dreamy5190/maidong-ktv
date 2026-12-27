@@ -256,6 +256,21 @@ $BT/apksigner verify 目标名.apk
      换盒子/换 ROM 时先看这行就能确认存储根落在哪。
   - 自查：`grep -rn "/storage/emulated\|/sdcard/MaidongKTV" app/src/main/java --include='*.kt'`
     除 `AppPaths` 的候选清单外不应再有硬编码。
+- **歌曲存储位置可在设置里切换（数据设置 → 歌曲存储位置）**：
+  用户可选默认存储、检测到的 U 盘/外置存储（`<卷根>/MaidongKTV`）或手填其他路径。约束：
+  1. 只迁移**歌曲目录**（`AppPaths.songRoot` 下的 `songs` / `import` / `video/cloud-song`）；
+     `state.json`、曲库 DB、录音等仍留在默认根目录 `AppPaths.root` —— 否则 U 盘拔掉后
+     App 读不到设置/曲库，可能直接闪退；
+  2. 设置存 `SharedPreferences("ktv")` 的 `song_storage_root`（与 `MainActivity.PREFS` 同名），
+     因为 `AppPaths.init` 必须在 `attachBaseContext` 阶段就解析好歌曲根；
+     启动时目标不可用（U 盘未插）要回退默认根并在 `song storage ... by=fallback-unavailable(...)`
+     留痕，**不要清掉配置**；
+  3. 切换时不搬旧文件：`AppPaths.cloudSongDirs()` / `MuseDatabase.songDirectories()` 返回
+     「当前目录 + 默认目录」，`SongOkDownloadManager.getLocalFile` 会复用旧目录里已下载的文件，
+     新下载落当前目录；`MuseDatabase.resolveSongFilePath` 也先查歌曲根、再回退默认根；
+  4. 检测 U 盘必须放后台线程（`/storage` 失效挂载点可能阻塞目录遍历）；`/proc/mounts`
+     只取 `/storage/*`、`/mnt/*` 的可移动文件系统，排除 `/storage/emulated`、`/mnt/media_rw` 等；
+  5. 切换前用真实小文件探针验证目标可写（`AppPaths.isUsableRoot`），不可写就提示、不落配置。
 - **⚠️ 老系统（API < 24）的 TLS 根证书**：`*.cherryonline.cn`（曲库同步 `mconn` / 点歌登录 `mws`）
   （自建 Gitea `http://ck.ac19.cn:6699` 不走 TLS，不涉及此问题。）
   `res/xml/network_security_config.xml` 里的三个内置根证书**只在 Android 7.0(API 24)+ 生效**，
@@ -360,6 +375,16 @@ $BT/apksigner verify 目标名.apk
   「取消随机续播、进入空闲态」分支 → **按钮按了完全没反应**（用户报「公放时切歌失效」）。
   约定：**任何"清理缓存"的改动都必须先确认它会删掉哪些目录**；要清理就只删**能证明有问题**的
   文件（见上条），**永远不要动用户已下载的正常歌曲**。
+- **本地歌曲删除**（列表行「⋯」/长按 → 操作面板 → 删除文件）：`showSongActions` 的入口条件用
+  `hasLocalSongFile()`（只判断文件是否存在），**不要**用 `SongFileValidator` 内容校验来卡入口 ——
+  本地导入的小文件/短片段过不了「≥6MB / TS ≥60s」校验，但用户仍然必须能删；
+  TV 上列表卡片是单一焦点目标（`descendantFocusability=BLOCK_DESCENDANTS`），行内「⋯」只对触摸
+  有效，遥控器操作面板的入口是 **「更多/菜单」键（`KEYCODE_MENU`，`dispatchKeyEvent` 里按焦点
+  marker 反查 `visibleSongs`）** 和 **长按确定键**（卡片的 `OnLongClickListener`）；
+  删除成功后要 `library.forgetLocalFile(path)` 清掉内存曲库缓存（否则「点歌 → 本地」等直接读
+  缓存的列表还会显示已删歌曲，看起来像删不掉），并同步清 `randomCandidates`；
+  `reloadCurrentBrowsePage()` 必须覆盖 `local/favorites/ordered/sang/downloads`，
+  否则会 fallback 到 `loadBrowsePage()`（未知 mode 返回空列表）把当前页刷成空白。
 - **⚠️ 主线程禁止网络 I/O**：`SongApiClient.getSongDownloadUrl` 的主线程分支只允许走
   本地 DB 兜底（`fetchFromDb`）。1.4.7 曾在该分支先调 `resolveNatively()` ——
   原生兜底最多 7 个源 × 8 秒超时，一旦有主线程调用者就会**卡死 UI 到 ANR**。

@@ -55,7 +55,11 @@ object SongOkDownloadManager {
     @JvmStatic
     fun getLocalFile(song: Song): File {
         val fileName = song.filename?.takeIf(String::isNotEmpty) ?: "${song.id}.ts"
-        return File("${MuseDatabase.VIDEO_ROOT}/${MuseDatabase.CLOUD_SONG_DIR}", fileName)
+        val current = File(AppPaths.cloudSongsDir, fileName)
+        // 切歌存储位置（如改存 U 盘）前下载的文件仍在默认目录，继续复用，避免重复下载。
+        return AppPaths.cloudSongDirs().asSequence()
+            .map { File(it, fileName) }
+            .firstOrNull { it.exists() } ?: current
     }
 
     @JvmStatic
@@ -307,8 +311,10 @@ object SongOkDownloadManager {
         var removed = 0
         var groups = 0
         runCatching {
-            val files = AppPaths.cloudSongsDir.listFiles().orEmpty()
-                .filter { it.isFile && it.extension.lowercase() in MEDIA_EXTENSIONS && it.length() > 0 }
+            val files = AppPaths.cloudSongDirs().flatMap { dir ->
+                dir.listFiles().orEmpty()
+                    .filter { it.isFile && it.extension.lowercase() in MEDIA_EXTENSIONS && it.length() > 0 }
+            }
             files.groupBy { it.length() }
                 .filterValues { it.size >= 2 }
                 .forEach { (_, sameSize) ->
